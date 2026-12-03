@@ -1413,8 +1413,8 @@ def image_grids_from_sizes(
                 mm_kwargs=hf_kwargs,
                 modality="image",
             )
-        except ValueError:
-            # Let the HF processor raise its own error.
+        except Exception:
+            # Let the HF processor raise its own error, such as for a zero-sized image.
             return None
         grids.append([1, resized.height // patch_size, resized.width // patch_size])
 

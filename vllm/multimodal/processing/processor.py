@@ -1787,20 +1787,29 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         """Apply the HF processor on the full prompt text,
         caching the results and reusing cached results.
         """
-        if inputs.metadata_only:
+        cache = inputs.cache
+        metadata_only = inputs.metadata_only
+        if metadata_only and cache is not None:
+            with timing_ctx.record("get_mm_hashes"):
+                mm_hashes = inputs.mm_hashes_override or self._get_mm_hashes(inputs)
+            inputs = replace(inputs, mm_hashes_override=mm_hashes)
+            # Reusing cached items is cheaper than building their metadata again.
+            metadata_only = not all(
+                all(cache.is_cached(hashes)) for hashes in mm_hashes.values()
+            )
+        if metadata_only:
             with timing_ctx.record("apply_hf_processor"):
                 # UUIDs matter only for reuse through a cache.
                 # Without one, the renderer may generate request-scoped UUIDs.
                 mm_metadata_data = self._apply_hf_processor_metadata_only(
                     inputs.mm_data_items,
                     inputs.hf_processor_mm_kwargs,
-                    inputs.mm_uuid_items if inputs.cache is not None else None,
+                    inputs.mm_uuid_items if cache is not None else None,
                 )
             if mm_metadata_data is not None:
                 # These items have no tensors, so they must not enter the cache.
                 return self._apply_hf_processor(inputs, timing_ctx, mm_metadata_data)
 
-        cache = inputs.cache
         has_passthrough_data = any(
             len(items.get_passthrough_data()) > 0
             for items in inputs.mm_data_items.values()

@@ -1517,7 +1517,8 @@ def _render_mm_payloads(
             },
             timeout=120,
         )
-        for mm_payload in ("tensors", "metadata", "none")
+        # Metadata-only renders reuse cached items, so they go first to miss the cache.
+        for mm_payload in ("metadata", "none", "tensors")
     }
 
 

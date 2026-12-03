@@ -820,9 +820,46 @@ def test_metadata_only_falls_back_for_unmodeled_options(
     assert _rendered_features(meta) == _rendered_features(full)
 
 
-@pytest.mark.parametrize("metadata_first", [True, False])
-def test_metadata_only_results_do_not_enter_the_cache(metadata_first: bool):
-    """A tensor request after a metadata-only one still gets pixel_values."""
+@pytest.mark.parametrize(
+    ("cached_idxs", "reuses_cache"), [([], False), ([0], False), ([0, 1], True)]
+)
+def test_metadata_only_reuses_the_cache_only_when_every_image_is_cached(
+    cached_idxs: list[int], reuses_cache: bool
+):
+    """Metadata-only results never enter the cache.
+
+    A request whose images are all cached reuses them instead.
+    """
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        limit_mm_per_prompt={"image": 2},
+        mm_processor_cache_gb=1,
+    )
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [
+        Image.new("RGB", (640, 480), color=(10, 200, 30)),
+        Image.new("RGB", (320, 240), color=(200, 10, 30)),
+    ]
+    for idx in cached_idxs:
+        _process_images(processor, [images[idx]], {}, metadata_only=False, cache=cache)
+
+    meta = _process_images(processor, images, {}, metadata_only=True, cache=cache)
+    full = _process_images(processor, images, {}, metadata_only=False, cache=cache)
+
+    assert all("pixel_values" in item for item in full["mm_kwargs"]["image"])
+    assert ["pixel_values" in item for item in meta["mm_kwargs"]["image"]] == [
+        reuses_cache
+    ] * 2
+    assert meta["mm_hashes"] == full["mm_hashes"]
+    assert _rendered_features(meta) == _rendered_features(full)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_metadata_only_hashes_each_request_once(
+    monkeypatch: pytest.MonkeyPatch, cached: bool
+):
+    """The cache check and the result share one set of hashes."""
     ctx = build_model_context(
         "Qwen/Qwen2.5-VL-3B-Instruct",
         limit_mm_per_prompt={"image": 1},
@@ -831,18 +868,56 @@ def test_metadata_only_results_do_not_enter_the_cache(metadata_first: bool):
     cache = MultiModalProcessorOnlyCache(ctx.model_config)
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     images = [Image.new("RGB", (640, 480), color=(10, 200, 30))]
+    if cached:
+        _process_images(processor, images, {}, metadata_only=False, cache=cache)
 
-    order = [True, False] if metadata_first else [False, True]
-    results = {
-        metadata_only: _process_images(
-            processor, images, {}, metadata_only=metadata_only, cache=cache
+    calls = []
+    get_mm_hashes = ProcessorInputs.get_mm_hashes
+
+    def counting_get_mm_hashes(self, *args, **kwargs):
+        calls.append(self)
+        return get_mm_hashes(self, *args, **kwargs)
+
+    monkeypatch.setattr(ProcessorInputs, "get_mm_hashes", counting_get_mm_hashes)
+    meta = _process_images(processor, images, {}, metadata_only=True, cache=cache)
+
+    assert len(calls) == 1
+    assert ("pixel_values" in meta["mm_kwargs"]["image"][0]) == cached
+
+
+def test_metadata_only_checks_the_cache_with_supplied_hashes():
+    """Hashes supplied by the caller, not the image data, decide cache reuse."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        limit_mm_per_prompt={"image": 1},
+        mm_processor_cache_gb=1,
+    )
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    tokenizer = processor.info.get_tokenizer()
+    prompt = tokenizer.encode(
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>hi"
+    )
+
+    def process(color, metadata_only):
+        return processor.apply(
+            ProcessorInputs(
+                prompt,
+                processor.info.parse_mm_data(
+                    {"image": [Image.new("RGB", (640, 480), color=color)]}
+                ),
+                cache=cache,
+                mm_hashes_override={"image": ["supplied"]},
+                metadata_only=metadata_only,
+            ),
+            TimingContext(),
         )
-        for metadata_only in order
-    }
 
-    assert "pixel_values" in results[False]["mm_kwargs"]["image"][0]
-    assert "pixel_values" not in results[True]["mm_kwargs"]["image"][0]
-    assert results[True]["mm_hashes"] == results[False]["mm_hashes"]
+    process((10, 200, 30), metadata_only=False)
+    meta = process((200, 10, 30), metadata_only=True)
+
+    assert meta["mm_hashes"] == {"image": ["supplied"]}
+    assert "pixel_values" in meta["mm_kwargs"]["image"][0]
 
 
 @pytest.mark.parametrize(
@@ -1206,12 +1281,13 @@ def test_metadata_only_does_not_transform_the_input_images(
     ],
 )
 @pytest.mark.parametrize(
-    "size", [(1, 1), (27, 29), (200, 1), (1, 201), (57, 3001), (4000, 3000)]
+    "size",
+    [(0, 28), (28, 0), (1, 1), (27, 29), (200, 1), (1, 201), (57, 3001), (4000, 3000)],
 )
 def test_metadata_only_matches_full_processing_at_size_edges(
     model_id: str, size: tuple[int, int]
 ):
-    """Tiny, odd, extreme aspect ratio and large images keep the HF result."""
+    """Empty, tiny, odd, extreme aspect ratio and large images keep the HF result."""
     ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1})
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     images = [Image.new("RGB", size)]
@@ -1291,15 +1367,19 @@ def test_metadata_only_falls_back_for_configured_sizes():
     assert _rendered_features(configured_meta) == _rendered_features(configured_full)
 
 
-def test_metadata_only_accepts_an_empty_image_list():
+@pytest.mark.parametrize("with_cache", [False, True])
+def test_metadata_only_accepts_an_empty_image_list(with_cache: bool):
     """An empty image list renders like the full path."""
     ctx = build_model_context(
-        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        limit_mm_per_prompt={"image": 1},
+        mm_processor_cache_gb=1,
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    cache = MultiModalProcessorOnlyCache(ctx.model_config) if with_cache else None
 
-    full = _process_images(processor, [], {}, metadata_only=False)
-    meta = _process_images(processor, [], {}, metadata_only=True)
+    full = _process_images(processor, [], {}, metadata_only=False, cache=cache)
+    meta = _process_images(processor, [], {}, metadata_only=True, cache=cache)
 
     assert meta["prompt_token_ids"] == full["prompt_token_ids"]
     assert meta["mm_hashes"] == full["mm_hashes"]
